@@ -1,0 +1,10 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "dev.fenocroft/proxmox",
+  "description": "Proxmox VE monitoring and scoped guest operations with optional Proxmox Backup Server.",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/fenocroft/feno-mcp-proxmox",
+    "source": "github"
+  }
+}
