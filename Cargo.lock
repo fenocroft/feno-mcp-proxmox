@@ -329,6 +329,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
+ "uuid",
  "webpki-roots",
  "x509-parser",
 ]

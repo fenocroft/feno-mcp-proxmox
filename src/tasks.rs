@@ -27,27 +27,32 @@ pub(crate) struct LogArgs {
 
 impl Proxmox {
     pub(crate) async fn task_log(&self, args: LogArgs) -> Result<Value> {
-        let api = match args.source.unwrap_or(Source::Pve) {
-            Source::Pve => &self.pve,
-            Source::Pbs => self.pbs.as_ref().context("PBS is not configured")?,
-        };
         let limit = args.limit.unwrap_or(30);
         ensure!(limit > 0, "limit must be positive");
         if let Some(node) = &args.node {
             valid_name(node)?;
         }
-        if let Some(upid) = args.upid {
-            let task_node = upid_node(&upid)?;
-            let node = args.node.as_deref().unwrap_or(match api.source {
-                Source::Pve => task_node,
-                Source::Pbs => "localhost",
-            });
+        let task_node = args.upid.as_deref().map(upid_node).transpose()?;
+        let (api, node) = match args.source.unwrap_or(Source::Pve) {
+            Source::Pve => (&self.pve, args.node.as_deref()),
+            Source::Pbs => {
+                let pbs = self.pbs.as_ref().context("PBS is not configured")?;
+                let node = match args.node.as_deref() {
+                    Some(node) => node,
+                    None => pbs.node().await?,
+                };
+                (&pbs.api, Some(node))
+            }
+        };
+        if let Some(upid) = args.upid.as_deref() {
+            let task_node = task_node.expect("UPID was validated");
+            let node = node.unwrap_or(task_node);
             ensure!(
-                node == task_node || (api.source == Source::Pbs && node == "localhost"),
+                api.source == Source::Pbs || node == task_node,
                 "node does not match the task UPID"
             );
             return self
-                .tail(api, node, &upid, usize::from(limit), args.failed_only)
+                .tail(api, node, upid, usize::from(limit), args.failed_only)
                 .await;
         }
 
@@ -56,8 +61,8 @@ impl Proxmox {
             ("limit", limit_query.as_str()),
             ("errors", if args.failed_only { "1" } else { "0" }),
         ];
-        let mut rows: Vec<Value> = match (api.source, args.node.as_deref()) {
-            (Source::Pve, None) => api.get(&["cluster", "tasks"], &[]).await?,
+        let mut rows: Vec<Value> = match (api.source, node) {
+            (_, None) => api.get(&["cluster", "tasks"], &[]).await?,
             (Source::Pve, Some(node)) => {
                 api.get(
                     &["nodes", node, "tasks"],
@@ -65,10 +70,7 @@ impl Proxmox {
                 )
                 .await?
             }
-            (Source::Pbs, node) => {
-                api.get(&["nodes", node.unwrap_or("localhost"), "tasks"], &query)
-                    .await?
-            }
+            (Source::Pbs, Some(node)) => api.get(&["nodes", node, "tasks"], &query).await?,
         };
         rows.sort_by_key(|row| std::cmp::Reverse(integer(&row["starttime"])));
         let tasks: Vec<_> = rows

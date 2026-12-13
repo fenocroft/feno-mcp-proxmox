@@ -253,11 +253,13 @@ impl Proxmox {
             async {
                 match &self.pbs {
                     Some(pbs) => {
-                        pbs.get(
-                            &["nodes", "localhost", "tasks"],
-                            &[("errors", "1"), ("limit", "501")],
-                        )
-                        .await
+                        let node = pbs.node().await?;
+                        pbs.api
+                            .get(
+                                &["nodes", node, "tasks"],
+                                &[("errors", "1"), ("limit", "501")],
+                            )
+                            .await
                     }
                     None => Ok(Vec::new()),
                 }

@@ -7,11 +7,11 @@ mod tasks;
 use std::{env, path::Path, sync::LazyLock, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
-pub use api::Endpoint;
-use api::{Api, HttpError, Source};
+use api::{Api, HttpError, Pbs, Source};
+pub use api::{Endpoint, PbsEndpoint};
 use feno_plugin_sdk::{ToolPlugin, events::CursorCodec};
 use futures_util::{StreamExt, stream};
-use protection::Protection;
+pub use protection::{HostEnvironment, HostHints, Protection};
 use regex::Regex;
 use reqwest::{Method, StatusCode};
 pub use schema::tools;
@@ -22,7 +22,7 @@ const PARALLEL_REQUESTS: usize = 8;
 
 pub struct Proxmox {
     pve: Api,
-    pbs: Option<Api>,
+    pbs: Option<Pbs>,
     protected: Protection,
     cursors: CursorCodec,
 }
@@ -37,14 +37,20 @@ impl Proxmox {
         let pbs_token = optional_env("PBS_API_TOKEN")?;
         let pbs_ca = optional_env("PBS_CA_CERT_PATH")?;
         let pbs_fingerprint = optional_env("PBS_TLS_SHA256_FINGERPRINT")?;
+        let pbs_node = optional_env("PBS_NODE")?;
         let pbs = match (pbs_url.as_deref(), pbs_token.as_deref()) {
-            (Some(url), Some(token)) => Some(Endpoint {
-                url,
-                token,
-                ca_cert_path: pbs_ca.as_deref().map(Path::new),
-                fingerprint: pbs_fingerprint.as_deref(),
+            (Some(url), Some(token)) => Some(PbsEndpoint {
+                endpoint: Endpoint {
+                    url,
+                    token,
+                    ca_cert_path: pbs_ca.as_deref().map(Path::new),
+                    fingerprint: pbs_fingerprint.as_deref(),
+                },
+                node: pbs_node.as_deref(),
             }),
-            (None, None) if pbs_ca.is_none() && pbs_fingerprint.is_none() => None,
+            (None, None) if pbs_ca.is_none() && pbs_fingerprint.is_none() && pbs_node.is_none() => {
+                None
+            }
             _ => bail!("PBS configuration requires both PBS_URL and PBS_API_TOKEN"),
         };
         let configured_key = optional_env("PROXMOX_CURSOR_KEY")?;
@@ -65,26 +71,31 @@ impl Proxmox {
                 fingerprint: pve_fingerprint.as_deref(),
             },
             pbs,
-            &optional_env("PROXMOX_PROTECTED_VMIDS")?.unwrap_or_default(),
+            Protection::discover(
+                &optional_env("PROXMOX_PROTECTED_VMIDS")?.unwrap_or_default(),
+                optional_env("PROXMOX_SELF_VMID")?.as_deref(),
+            )?,
             key,
         )
     }
 
     pub fn new(
         pve: Endpoint<'_>,
-        pbs: Option<Endpoint<'_>>,
-        protected: &str,
+        pbs: Option<PbsEndpoint<'_>>,
+        protected: Protection,
         key: &[u8],
     ) -> Result<Self> {
         let pve = Api::new(pve, Source::Pve)?;
-        let pbs = pbs
-            .map(|endpoint| Api::new(endpoint, Source::Pbs))
-            .transpose()?;
-        let scope = json!([pve.base.as_str(), pbs.as_ref().map(|api| api.base.as_str())]);
+        let pbs = pbs.map(Pbs::new).transpose()?;
+        let scope = json!([
+            pve.base.as_str(),
+            pbs.as_ref()
+                .map(|pbs| (pbs.api.base.as_str(), pbs.configured_node()))
+        ]);
         Ok(Self {
             pve,
             pbs,
-            protected: Protection::discover(protected)?,
+            protected,
             cursors: CursorCodec::new(key)?.scoped(scope.to_string()),
         })
     }
@@ -158,7 +169,7 @@ impl Proxmox {
         let Some(pbs) = &self.pbs else {
             return Ok(vec![]);
         };
-        let stores: Vec<Value> = pbs.get(&["admin", "datastore"], &[]).await?;
+        let stores: Vec<Value> = pbs.api.get(&["admin", "datastore"], &[]).await?;
         stream::iter(stores)
             .map(|row| async move {
                 let store = row["store"]
@@ -166,6 +177,7 @@ impl Proxmox {
                     .context("PBS datastore missing name")?;
                 valid_name(store)?;
                 let status: Value = pbs
+                    .api
                     .get(&["admin", "datastore", store, "status"], &[])
                     .await?;
                 Ok(json!({
@@ -304,6 +316,14 @@ impl Proxmox {
         target.validate()?;
         if self.protected.ids.contains(&target.vmid) {
             bail!("PROTECTED_GUEST_DENIED: VMID is protected");
+        }
+        if matches!(args.action, Action::Shutdown | Action::Reboot) {
+            let self_vmid = self.resolve_self_vmid().await.context(
+                "PROTECTED_GUEST_DENIED: host guest identity could not be resolved; set PROXMOX_SELF_VMID",
+            )?;
+            if self_vmid == Some(target.vmid) {
+                bail!("PROTECTED_GUEST_DENIED: VMID runs this plugin");
+            }
         }
         let config = self
             .config(&target)
@@ -454,7 +474,7 @@ impl Proxmox {
         let text = self
             .pbs
             .as_ref()
-            .map_or(text.clone(), |pbs| pbs.redact(&text));
+            .map_or(text.clone(), |pbs| pbs.api.redact(&text));
         let text = feno_plugin_sdk::redact_secrets(&text);
         let text = SECRETS.replace_all(&text, "${1}[REDACTED]");
         let text = URL_AUTH.replace_all(&text, "${1}[REDACTED]@");

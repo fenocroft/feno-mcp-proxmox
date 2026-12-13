@@ -16,6 +16,9 @@ use rustls::{
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio::sync::OnceCell;
+
+use crate::valid_name;
 
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 
@@ -40,6 +43,54 @@ pub struct Endpoint<'a> {
     pub token: &'a str,
     pub ca_cert_path: Option<&'a Path>,
     pub fingerprint: Option<&'a str>,
+}
+
+pub struct PbsEndpoint<'a> {
+    pub endpoint: Endpoint<'a>,
+    pub node: Option<&'a str>,
+}
+
+pub(crate) struct Pbs {
+    pub(crate) api: Api,
+    node: OnceCell<String>,
+}
+
+impl Pbs {
+    pub(crate) fn new(endpoint: PbsEndpoint<'_>) -> Result<Self> {
+        if let Some(node) = endpoint.node {
+            valid_name(node).context("invalid PBS_NODE")?;
+        }
+        Ok(Self {
+            api: Api::new(endpoint.endpoint, Source::Pbs)?,
+            node: OnceCell::new_with(endpoint.node.map(str::to_owned)),
+        })
+    }
+
+    pub(crate) async fn node(&self) -> Result<&str> {
+        let node = self
+            .node
+            .get_or_try_init(|| async {
+                let nodes: Vec<Value> = self
+                    .api
+                    .get(&["nodes"], &[])
+                    .await
+                    .context("could not discover PBS node; set PBS_NODE")?;
+                let [row] = nodes.as_slice() else {
+                    anyhow::bail!("PBS did not report exactly one node; set PBS_NODE");
+                };
+                let node = row["node"]
+                    .as_str()
+                    .context("PBS did not report a node name; set PBS_NODE")?;
+                valid_name(node).context("PBS reported an invalid node name; set PBS_NODE")?;
+                Ok::<_, anyhow::Error>(node.to_owned())
+            })
+            .await?;
+        Ok(node)
+    }
+
+    pub(crate) fn configured_node(&self) -> Option<&str> {
+        self.node.get().map(String::as_str)
+    }
 }
 
 pub(crate) struct Api {

@@ -13,8 +13,10 @@ and makes HTTPS API calls from the host running the plugin.
 | `PROXMOX_CA_CERT_PATH` | Optional path to the PVE CA certificate or PEM bundle. |
 | `PROXMOX_TLS_SHA256_FINGERPRINT` | Optional SHA-256 of the PVE leaf certificate's DER bytes. Accepts hex with or without colons. |
 | `PROXMOX_PROTECTED_VMIDS` | Comma-separated VMIDs denied by `manage_guest_power`, e.g. `100,101`. |
+| `PROXMOX_SELF_VMID` | VMID of the guest running `fenod`. Set this when automatic identity checks cannot identify the guest unambiguously. |
 | `PBS_URL` | Optional PBS HTTPS origin, e.g. `https://pbs.example.net:8007`. Set with `PBS_API_TOKEN`. |
 | `PBS_API_TOKEN` | `USER@REALM!TOKENID:SECRET` (PBS uses `:` before the secret). |
+| `PBS_NODE` | Optional PBS node name for task lists, logs and events. If omitted, the plugin discovers the single name from PBS `/api2/json/nodes` and caches it until restart. |
 | `PBS_CA_CERT_PATH` | Optional PBS CA PEM file. |
 | `PBS_TLS_SHA256_FINGERPRINT` | Optional SHA-256 of the PBS leaf DER certificate, same format as PVE. |
 | `PROXMOX_CURSOR_KEY` | Optional secret of at least 32 bytes for cursors that survive restarts; otherwise a random key is generated at startup. |
@@ -48,7 +50,7 @@ dispatch. Its read-only annotations alone do not enforce approval.
 transport = "stdio"
 command = "/usr/bin/feno-mcp-proxmox"
 env_passthrough = [
-  "PROXMOX_URL", "PROXMOX_PROTECTED_VMIDS",
+  "PROXMOX_URL", "PROXMOX_PROTECTED_VMIDS", "PROXMOX_SELF_VMID",
   "PROXMOX_CA_CERT_PATH", "PROXMOX_TLS_SHA256_FINGERPRINT",
 ]
 call_timeout_ms = 75000
@@ -79,23 +81,34 @@ delivery = "push"
 max_run_mode = "readonly"
 ```
 
-If enabling PBS, pass `PBS_URL` and its TLS settings through and add `PBS_API_TOKEN`
-to `env_from_host`. Map `PROXMOX_CURSOR_KEY` there when stable cursors are needed.
+If enabling PBS, pass `PBS_URL`, any TLS settings and any `PBS_NODE` override
+through and add `PBS_API_TOKEN` to `env_from_host`. Set `PBS_NODE` if node
+discovery is unavailable or does not return one valid name. Map
+`PROXMOX_CURSOR_KEY` to `env_from_host` when stable cursors are needed.
 For a read-only deployment, grant audit privileges only and omit the two
 mutations from `expose_tools`.
 
 ### Protected guests
 
-The power tool rejects explicit VMIDs and VMIDs found in `/etc/hostname`
-or tagged Linux DMI/SMBIOS hints (`vmid=100`, `qemu-100`, `lxc-100`, or
-`Proxmox VM: 100`) before any network request. It then checks the target's
-current PVE configuration and denies power calls when the name matches the
-local short hostname, when a name or tag identifies critical infrastructure
-(e.g. `opnsense`, `pfsense`, `truenas`, `router`, or `storage`), or when the
-identity cannot be verified. List the `fenod` host guest and every critical
-guest explicitly if their identity is not encoded in a recognized name or
-hint. The API does not offer an atomic read-config-and-power operation; an
-explicit VMID and scoped ACL are independent of guest renames.
+The power tool rejects explicitly protected VMIDs, `PROXMOX_SELF_VMID`,
+and VMIDs found in `/etc/hostname` or tagged Linux DMI/SMBIOS hints
+(`vmid=100`, `qemu-100`, `lxc-100`, or `Proxmox VM: 100`) before any network
+request. It also checks the target's current configuration for matching
+host identity and names or tags identifying critical infrastructure
+(e.g. `opnsense`, `pfsense`, `truenas`, `router`, or `storage`).
+
+When the plugin detects that it is running in a VM or container, shutdown
+and reboot require a unique match in the PVE guest inventory. Containers
+match by short hostname; VMs prefer the local DMI system UUID matched
+against the QEMU `smbios1` UUID, and can use a unique hostname when UUID
+information is unavailable. The check fails closed on missing, ambiguous
+or unreadable inventory and conflicting identities. Set `PROXMOX_SELF_VMID`
+to pin the correct guest ID when names are duplicated, the guest is outside
+the token's inventory visibility, or Linux does not expose the needed hints.
+This override bypasses host inventory matching; the target's identity and
+critical-infrastructure checks still apply. The PVE API offers no atomic
+read-config-and-power operation; use VMID guards and scoped ACLs for
+protection across guest renames.
 
 `shutdown` is graceful. Hard stop and rollback are outside the tool
 contract; there is no `--allow-hard-stop` switch.
@@ -107,7 +120,7 @@ contract; there is no `--allow-hard-stop` switch.
 | `cluster_and_node_summary` | No arguments. Node CPU, RAM, load averages, quorum, PVE storage fill and optional PBS datastore fill. Node, quorum or PBS errors are reported in the result when the PVE resource list is available. |
 | `list_guests` | Optional `node`, `kind` (`qemu`, `lxc`, `all`), `status` (`running`, `stopped`, `all`), or exact `tag`. Returns table columns and guest rows. |
 | `inspect_guest_and_snapshots` | Requires `node`, `kind` (`qemu` or `lxc`), `vmid`. Returns selected config, QEMU agent IPs if available, and snapshots with their parent links. Sensitive cloud-init fields and arbitrary guest args are omitted. |
-| `get_task_or_backup_log` | `source` defaults to `pve`; a PBS node defaults to `localhost`. Without `upid`, lists recent tasks. With `upid`, returns the status and the log tail, preferring failure lines on failed tasks. `failed_only` filters listings or keeps just matching log lines. `limit` defaults to 30 (max 255); returned log text is capped at 32 KiB and redacted for common credential formats. Restrict log access using ACLs. |
+| `get_task_or_backup_log` | `source` defaults to `pve`; PBS uses the tool's `node`, `PBS_NODE`, or the discovered PBS node in that order. Without `upid`, lists recent tasks. With `upid`, returns the status and the log tail, preferring failure lines on failed tasks. `failed_only` filters listings or keeps just matching log lines. `limit` defaults to 30 (max 255); returned log text is capped at 32 KiB and redacted for common credential formats. Restrict log access using ACLs. |
 | `create_snapshot` | Requires `node`, `kind`, `vmid`, and `snap_name` (2–32 ASCII letters, digits or underscores; PVE may impose additional rules). Optional `description` and QEMU-only `include_ram` (default `false`). After submission, polls the task for up to 60 seconds and returns its UPID and state. `pending` means PVE may still be working; `unknown` means status could not be verified. Query the UPID before retrying. |
 | `manage_guest_power` | Requires `node`, `kind`, `vmid`, and `action` (`start`, `shutdown`, `reboot`). Returns the submitted UPID; use the task tool to check completion. |
 
@@ -131,8 +144,9 @@ scoped to endpoint and filter, but not encrypted.
 
 ## Build and test
 
-`cargo test --locked --all-targets` runs against loopback HTTPS mocks; no
-Proxmox host or real token is required. `--tools-json` exports all six tool
+`cargo test --locked --all-targets` runs against loopback HTTPS mocks with
+injected host identity hints; no Proxmox host or real token is required.
+`--tools-json` exports all six tool
 schemas without credentials or network access. CI enforces a 920-token
 schema budget and verifies a static x86-64 musl build; tagged releases use
 the organization workflow for x86-64 and ARM64 musl artifacts.

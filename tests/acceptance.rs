@@ -2,12 +2,14 @@ mod support;
 
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
 use anyhow::Result;
-use feno_mcp_proxmox::{Endpoint, Proxmox, tools};
+use feno_mcp_proxmox::{
+    Endpoint, HostEnvironment, HostHints, PbsEndpoint, Protection, Proxmox, tools,
+};
 use feno_plugin_sdk::{
     ToolPlugin,
     events::{Sep3415Error, Sep3415EventSource, now_ms},
@@ -21,7 +23,8 @@ const PBS_TOKEN: &str = "audit@pbs!feno:pbs-secret-for-tests";
 const CURSOR_KEY: &[u8] = b"mock-only-key-with-at-least-32-bytes";
 const PVE_UPID: &str = "UPID:pve1:00000001:00000001:00000001:qmstart:205:operator@pve:";
 const PBS_UPID: &str =
-    "UPID:backup:00000001:00000001:00000001:00000001:verify:datastore:audit@pbs:";
+    "UPID:vault-a:00000001:00000001:00000001:00000001:verify:datastore:audit@pbs:";
+const HOST_UUID: &str = "6811f062-cd45-4564-a64a-7881603c920f";
 
 fn endpoint<'a>(mock: &'a Mock, token: &'a str) -> Endpoint<'a> {
     Endpoint {
@@ -35,10 +38,17 @@ fn endpoint<'a>(mock: &'a Mock, token: &'a str) -> Endpoint<'a> {
 fn plugin(pve: &Mock, pbs: Option<&Mock>, protected: &str) -> Result<Proxmox> {
     Proxmox::new(
         endpoint(pve, PVE_TOKEN),
-        pbs.map(|mock| endpoint(mock, PBS_TOKEN)),
-        protected,
+        pbs.map(|mock| PbsEndpoint {
+            endpoint: endpoint(mock, PBS_TOKEN),
+            node: None,
+        }),
+        bare_metal(protected)?,
         CURSOR_KEY,
     )
+}
+
+fn bare_metal(protected: &str) -> Result<Protection> {
+    Protection::new(protected, None, HostHints::default())
 }
 
 #[test]
@@ -150,7 +160,7 @@ async fn proxmox_protected_vmid_and_tls_test() -> Result<()> {
             ..endpoint(&mock, PVE_TOKEN)
         },
         None,
-        "",
+        bare_metal("")?,
         CURSOR_KEY,
     )?;
     let before = mock.requests.lock().unwrap().len();
@@ -171,7 +181,7 @@ async fn proxmox_protected_vmid_and_tls_test() -> Result<()> {
                 ..endpoint(&mock, PVE_TOKEN)
             },
             None,
-            "",
+            bare_metal("")?,
             CURSOR_KEY,
         )?;
         client
@@ -185,7 +195,7 @@ async fn proxmox_protected_vmid_and_tls_test() -> Result<()> {
             ..endpoint(&mock, PVE_TOKEN)
         },
         None,
-        "",
+        bare_metal("")?,
         CURSOR_KEY,
     )?;
     assert!(
@@ -200,7 +210,7 @@ async fn proxmox_protected_vmid_and_tls_test() -> Result<()> {
             ..endpoint(&mock, PVE_TOKEN)
         },
         None,
-        "",
+        bare_metal("")?,
         CURSOR_KEY,
     )?;
     assert!(
@@ -210,9 +220,242 @@ async fn proxmox_protected_vmid_and_tls_test() -> Result<()> {
             .is_err()
     );
     let wrong_host = Mock::start("wrong.invalid", |_| data(json!([]))).await?;
-    let client = Proxmox::new(endpoint(&wrong_host, PVE_TOKEN), None, "", CURSOR_KEY)?;
+    let client = Proxmox::new(
+        endpoint(&wrong_host, PVE_TOKEN),
+        None,
+        bare_metal("")?,
+        CURSOR_KEY,
+    )?;
     assert!(client.call("list_guests", json!({})).await.is_err());
     assert!(wrong_host.requests.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn guest_power_resolves_host_by_inventory_hostname_and_smbios_uuid() -> Result<()> {
+    let mock = Mock::start("127.0.0.1", |request| match request.path.as_str() {
+        "/api2/json/cluster/resources" => {
+            assert_eq!(request.query["type"], "vm");
+            data(json!([
+                {"vmid":201,"type":"lxc","node":"pve1","name":"local-ct"},
+                {"vmid":202,"type":"qemu","node":"pve1","name":"renamed-guest"},
+                {"vmid":205,"type":"qemu","node":"pve1","name":"worker"}
+            ]))
+        }
+        "/api2/json/nodes/pve1/qemu/202/config" => data(json!({
+            "name":"renamed-guest",
+            "smbios1":format!("manufacturer=Example,uuid={}", HOST_UUID.to_uppercase())
+        })),
+        "/api2/json/nodes/pve1/qemu/205/config" => data(json!({"name":"worker"})),
+        "/api2/json/nodes/pve1/qemu/205/status/shutdown" => data(json!(PVE_UPID)),
+        _ => not_found(),
+    })
+    .await?;
+
+    let lxc = Proxmox::new(
+        endpoint(&mock, PVE_TOKEN),
+        None,
+        Protection::new(
+            "",
+            None,
+            HostHints {
+                environment: HostEnvironment::Container,
+                hostname: Some("LOCAL-CT.example.test"),
+                smbios_uuid: Some(HOST_UUID),
+                ..HostHints::default()
+            },
+        )?,
+        CURSOR_KEY,
+    )?;
+    let error = lxc
+        .call(
+            "manage_guest_power",
+            json!({
+                "node":"pve1","kind":"lxc","vmid":201,"action":"shutdown"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("PROTECTED_GUEST_DENIED: VMID runs this plugin")
+    );
+    assert_eq!(
+        mock.requests.lock().unwrap().len(),
+        1,
+        "LXC uses inventory, not DMI"
+    );
+
+    let qemu = Proxmox::new(
+        endpoint(&mock, PVE_TOKEN),
+        None,
+        Protection::new(
+            "",
+            None,
+            HostHints {
+                environment: HostEnvironment::VirtualMachine,
+                hostname: Some("hostname-does-not-match"),
+                smbios_uuid: Some(HOST_UUID),
+                ..HostHints::default()
+            },
+        )?,
+        CURSOR_KEY,
+    )?;
+    let error = qemu
+        .call(
+            "manage_guest_power",
+            json!({
+                "node":"pve1","kind":"qemu","vmid":202,"action":"reboot"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("PROTECTED_GUEST_DENIED: VMID runs this plugin")
+    );
+    assert!(
+        mock.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| request.method == "GET")
+    );
+    let response = qemu
+        .call(
+            "manage_guest_power",
+            json!({
+                "node":"pve1","kind":"qemu","vmid":205,"action":"shutdown"
+            }),
+        )
+        .await?;
+    assert_eq!(response["state"], "submitted");
+    Ok(())
+}
+
+#[tokio::test]
+async fn unresolved_or_ambiguous_host_denies_disruptive_power_unless_explicitly_identified()
+-> Result<()> {
+    let mock = Mock::start("127.0.0.1", |request| match request.path.as_str() {
+        "/api2/json/cluster/resources" => data(json!([
+            {"vmid":201,"type":"qemu","node":"pve1","name":"same-name"},
+            {"vmid":202,"type":"qemu","node":"pve1","name":"same-name"},
+            {"vmid":205,"type":"qemu","node":"pve1","name":"worker"}
+        ])),
+        "/api2/json/nodes/pve1/qemu/201/config" | "/api2/json/nodes/pve1/qemu/202/config" => {
+            data(json!({"name":"same-name","smbios1":format!("uuid={HOST_UUID}")}))
+        }
+        "/api2/json/nodes/pve1/qemu/205/config" => data(json!({"name":"worker"})),
+        "/api2/json/nodes/pve1/qemu/205/status/reboot" => data(json!(PVE_UPID)),
+        _ => not_found(),
+    })
+    .await?;
+    let guest = |hostname, self_vmid| {
+        Proxmox::new(
+            endpoint(&mock, PVE_TOKEN),
+            None,
+            Protection::new(
+                "",
+                self_vmid,
+                HostHints {
+                    environment: HostEnvironment::VirtualMachine,
+                    hostname,
+                    ..HostHints::default()
+                },
+            )?,
+            CURSOR_KEY,
+        )
+    };
+    let reboot = |vmid| json!({"node":"pve1","kind":"qemu","vmid":vmid,"action":"reboot"});
+    for hostname in [Some("no-match"), Some("same-name"), None] {
+        let error = guest(hostname, None)?
+            .call("manage_guest_power", reboot(205))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("PROTECTED_GUEST_DENIED"));
+    }
+    assert!(
+        mock.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| request.path == "/api2/json/cluster/resources")
+    );
+    mock.requests.lock().unwrap().clear();
+
+    let uuid_guest = Proxmox::new(
+        endpoint(&mock, PVE_TOKEN),
+        None,
+        Protection::new(
+            "",
+            None,
+            HostHints {
+                environment: HostEnvironment::VirtualMachine,
+                smbios_uuid: Some(HOST_UUID),
+                ..HostHints::default()
+            },
+        )?,
+        CURSOR_KEY,
+    )?;
+    let error = uuid_guest
+        .call("manage_guest_power", reboot(205))
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("matches multiple VMIDs"));
+    assert!(
+        mock.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| request.method == "GET")
+    );
+    mock.requests.lock().unwrap().clear();
+
+    let plugin = guest(Some("same-name"), Some("202"))?;
+    let error = plugin
+        .call("manage_guest_power", reboot(202))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("PROTECTED_GUEST_DENIED"));
+    assert!(mock.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        plugin.call("manage_guest_power", reboot(205)).await?["state"],
+        "submitted"
+    );
+    assert_eq!(
+        mock.requests.lock().unwrap().len(),
+        2,
+        "override bypasses inventory matching"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pbs_node_override_skips_discovery() -> Result<()> {
+    let pve = Mock::start("127.0.0.1", |_| not_found()).await?;
+    let pbs = Mock::start("127.0.0.1", |request| match request.path.as_str() {
+        "/api2/json/nodes/vault-b/tasks" => data(json!([{"worker_type":"backup","status":"OK"}])),
+        _ => not_found(),
+    })
+    .await?;
+    let plugin = Proxmox::new(
+        endpoint(&pve, PVE_TOKEN),
+        Some(PbsEndpoint {
+            endpoint: endpoint(&pbs, PBS_TOKEN),
+            node: Some("vault-b"),
+        }),
+        bare_metal("")?,
+        CURSOR_KEY,
+    )?;
+    let tasks = plugin
+        .call("get_task_or_backup_log", json!({"source":"pbs"}))
+        .await?;
+    assert_eq!(tasks["tasks"][0]["type"], "backup");
+    let requests = pbs.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/api2/json/nodes/vault-b/tasks");
     Ok(())
 }
 
@@ -253,14 +496,15 @@ async fn pve_tools_snapshot_and_pbs_log() -> Result<()> {
     let pbs = Mock::start("127.0.0.1", |request| {
         assert_eq!(request.authorization, format!("PBSAPIToken={PBS_TOKEN}"));
         match request.path.as_str() {
+            "/api2/json/nodes" => data(json!([{"node":"vault-a"}])),
             "/api2/json/admin/datastore" => data(json!([{"store":"secondary"}])),
             "/api2/json/admin/datastore/secondary/status" => data(json!({"total":1000,"used":150})),
-            "/api2/json/nodes/localhost/tasks" => data(json!([
+            "/api2/json/nodes/vault-a/tasks" => data(json!([
                 {"worker_type":"verify","worker_id":"secondary","upid":PBS_UPID,"status":"verification failed","starttime":123,"endtime":125},
                 {"worker_type":"backup","status":"OK","starttime":122,"endtime":124}
             ])),
-            path if path.contains(PBS_UPID) && path.ends_with("/status") => data(json!({"status":"stopped","exitstatus":"dictionary failed"})),
-            path if path.contains(PBS_UPID) && path.ends_with("/log") => {
+            path if path == format!("/api2/json/nodes/vault-a/tasks/{PBS_UPID}/status") => data(json!({"status":"stopped","exitstatus":"dictionary failed"})),
+            path if path == format!("/api2/json/nodes/vault-a/tasks/{PBS_UPID}/log") => {
                 if request.query["limit"] == "1" {
             (200, json!({"total":15,"data":[{"n":1,"t":"begin"}]}))
                 } else {
@@ -324,19 +568,29 @@ async fn pve_tools_snapshot_and_pbs_log() -> Result<()> {
         log["lines"],
         json!([{"n":13,"text":"ERROR secret=[REDACTED]"},{"n":15,"text":"TASK ERROR: verification failed"}])
     );
+    assert_eq!(log["node"], "vault-a");
+    assert_eq!(
+        pbs.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.path == "/api2/json/nodes")
+            .count(),
+        1
+    );
     Ok(())
 }
 
 #[tokio::test]
 async fn event_transitions_filters_pagination_and_stdio() -> Result<()> {
-    let phase = Arc::new(AtomicUsize::new(0));
-    let pve_phase = phase.clone();
+    let transition = Arc::new(AtomicU64::new(0));
+    let pve_transition = transition.clone();
     let mock = Mock::start("127.0.0.1", move |r| {
-        let phase = pve_phase.load(Ordering::SeqCst);
-        let pivot = now_ms() / 1000;
+        let pivot = pve_transition.load(Ordering::SeqCst);
+        let changed = pivot != 0;
         match r.path.as_str() {
             "/api2/json/cluster/resources" if r.query["type"] == "vm" => {
-                let status = if phase == 2 { "stopped" } else { "running" };
+                let status = if changed { "stopped" } else { "running" };
                 data(json!([
                     {"type":"qemu","vmid":205,"node":"pve1","name":"app","status":status,"tags":"watch"},
                     {"type":"qemu","vmid":206,"node":"pve1","name":"jobs","status":status,"onboot":1},
@@ -345,13 +599,13 @@ async fn event_transitions_filters_pagination_and_stdio() -> Result<()> {
             }
             "/api2/json/nodes/pve1/lxc/207/config" => data(json!({"hostname":"cache","onboot":1})),
             "/api2/json/cluster/resources" => {
-                let used = if phase == 2 { 96 } else { 20 };
+                let used = if changed { 96 } else { 20 };
                 data(json!([
                     {"type":"storage","node":"pve1","storage":"tank","disk":used,"maxdisk":100},
                     {"type":"storage","node":"pve1","storage":"fast","disk":used,"maxdisk":100}
                 ]))
             }
-            "/api2/json/cluster/tasks" if phase == 2 => data(json!([
+            "/api2/json/cluster/tasks" if changed => data(json!([
                 {"type":"qmshutdown","id":"206","status":"OK","starttime":pivot,"endtime":pivot},
                 {"type":"vzdump","upid":PVE_UPID,"status":"backup failed","starttime":pivot,"endtime":pivot}
             ])),
@@ -359,14 +613,18 @@ async fn event_transitions_filters_pagination_and_stdio() -> Result<()> {
             _ => not_found(),
         }
     }).await?;
-    let pbs_phase = phase.clone();
+    let pbs_transition = transition.clone();
     let pbs = Mock::start("127.0.0.1", move |request| match request.path.as_str() {
+        "/api2/json/nodes" => data(json!([{"node":"vault-a"}])),
         "/api2/json/admin/datastore" => data(json!([])),
-        "/api2/json/nodes/localhost/tasks" if pbs_phase.load(Ordering::SeqCst) == 2 => {
-            let pivot = now_ms() / 1000;
-            data(json!([{"worker_type":"verify","upid":PBS_UPID,"status":"verification failed","starttime":pivot,"endtime":pivot}]))
+        "/api2/json/nodes/vault-a/tasks" => {
+            let pivot = pbs_transition.load(Ordering::SeqCst);
+            if pivot == 0 {
+                data(json!([]))
+            } else {
+                data(json!([{"worker_type":"verify","upid":PBS_UPID,"status":"verification failed","starttime":pivot,"endtime":pivot}]))
+            }
         }
-        "/api2/json/nodes/localhost/tasks" => data(json!([])),
         _ => not_found(),
     }).await?;
     let plugin = plugin(&mock, Some(&pbs), "")?;
@@ -381,7 +639,7 @@ async fn event_transitions_filters_pagination_and_stdio() -> Result<()> {
         .poll_events("guest.unexpected_stop", &ignored, None, None, 10)
         .await?
         .cursor;
-    phase.store(2, Ordering::SeqCst);
+    transition.store(now_ms() / 1000, Ordering::SeqCst);
     let page = plugin
         .poll_events(
             "guest.unexpected_stop",
